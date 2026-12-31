@@ -4677,9 +4677,10 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
       // magpie renews the sign-in before asking, and asks once a Beijing day.
       async checkin(getAuth) {
         const nextDayIso = new Date(nextBeijingMidnight()).toISOString()
+        try {
         const auth = await getAuth()
         let cred = credentialOf(auth)
-        if (!cred?.access_key_id) return { outcome: "failed", message: "not signed in", signIn: "kept" }
+        if (!cred?.access_key_id) return { outcome: "failed", message: "not signed in", until: nextDayIso, signIn: "kept" }
         cred = await ensureFreshCredential(auth, getAuth)
         if (stationOf(cred) !== STATIONS.mainland) return { outcome: "inactive", message: "no daily check-in on this station", until: nextDayIso, signIn: "kept" }
         const key = await ledgerKey(cred)
@@ -4720,10 +4721,16 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
         }
 
         const { grant, grants, unconfirmed, ...r } = await dailyCheckin(cred, retryingFetcher, { unconfirmed: left })
-        if ((r.outcome === "failed" || r.outcome === "ineligible" || r.outcome === "inactive") && !r.until) {
-          r.until = nextDayIso
+        if (r.outcome !== "claimed" && r.outcome !== "done") {
+          if (!r.until) r.until = nextDayIso
+          if (r.signIn === undefined) r.signIn = "kept"
+          // WAF / HTML slider / explicit gateway security refusal (TM.00000001 403)
+          // is a captcha, never a lapsed sign-in.
+          if (r.outcome === "failed" && /TM\.00000001|<html|<!doctype|captcha|滑块|安全验证|WAF|access denied/i.test(String(r.message ?? ""))) {
+            r.outcome = "captcha"
+            r.message = `CodeArts 网关风控/验证拦截：${r.message}`.slice(0, 280)
+          }
         }
-        if (r.signIn === undefined && r.outcome !== "claimed" && r.outcome !== "done") r.signIn = "kept" 
         // A claim whose confirm failed is kept for the next check-in; one
         // confirmed now, or found done, is dropped.
         const kept = Array.isArray(unconfirmed) ? unconfirmed : unconfirmed ? [unconfirmed] : []
@@ -4742,6 +4749,9 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
           for (const item of newGrants) recordGrant(ledgerPath, key, item)
         }
         return r
+        } catch (e) {
+          return { outcome: "failed", message: String(e?.message ?? e).slice(0, 280), until: nextDayIso, signIn: "kept" }
+        }
       },
 
       // The methods in the order the host picks them by (see `methodsNow`).
@@ -6262,11 +6272,11 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
 
       /** The daily claim; claiming twice is idempotent (a 2xx with no skus is `done`). */
       async checkin(getAuth) {
-        const stored = await getAuth()
-        const cred = credential(stored)
-        if (!cred) return { outcome: "failed", message: "未登录" }
         const nextDayIso = new Date(nextBeijingMidnight()).toISOString()
         try {
+          const stored = await getAuth()
+          const cred = credential(stored)
+          if (!cred) return { outcome: "failed", message: "未登录", until: nextDayIso, signIn: "kept" }
           let use = cred
           if (nearOfficeAceExpiry(cred) && cred.refresh_token) {
             try {
@@ -6275,12 +6285,30 @@ export const OfficeAceAuthPlugin = async ({ client } = {}, options = {}) => {
               /* try with what is stored */
             }
           }
-          const result = await officeAceCheckin(use, fetcher)
+          let result = await officeAceCheckin(use, fetcher)
+          // IAM credential refusal (APIG.0301 / STS expired) on a 401: renew once
+          // under the account lock and replay once. A 403 WAF/HTML block is
+          // captcha, NEVER signIn "expired".
+          const statusOfMsg = (m) => Number(String(m ?? "").match(/^HTTP (\d{3})/)?.[1] || 0)
+          if (result.outcome === "failed" && statusOfMsg(result.message) === 401 && isIamCredentialRefusal(401, result.message ?? "") && cred.refresh_token) {
+            try {
+              const renewed = await renewHeld(use, stored)
+              if (renewed?.access_key_id) result = await officeAceCheckin(renewed, fetcher)
+            } catch { /* keep the failed answer with signIn kept */ }
+          }
           if (result.outcome === "claimed") log(`签到：${result.message ?? "已领取"}`)
-          if ((result.outcome === "failed" || result.outcome === "ineligible") && !result.until) result.until = nextDayIso
+          if (result.outcome !== "claimed" && result.outcome !== "done") {
+            const t = `${result.message ?? ""}`
+            const st = statusOfMsg(t)
+            if (result.outcome === "failed" && (st === 429 || /captcha|滑块|安全验证|secsdk|<html|<!doctype|WAF|access denied/i.test(t))) {
+              result.outcome = "captcha"
+            }
+            if (!result.until) result.until = nextDayIso
+            if (result.signIn === undefined) result.signIn = "kept"
+          }
           return result
         } catch (e) {
-          return { outcome: "failed", message: String(e?.message ?? e).slice(0, 300), until: nextDayIso }
+          return { outcome: "failed", message: String(e?.message ?? e).slice(0, 300), until: nextDayIso, signIn: "kept" }
         }
       },
     },
