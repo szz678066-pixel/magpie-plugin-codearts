@@ -205,16 +205,33 @@ export function createTurnState(namespace, { now = Date.now, ttl = 6 * 60 * 60 *
       for (const [key, turn] of turns) if (at - turn.touched >= ttl) turns.delete(key)
       const explicit = [headers.get("x-ot-session-id"), headers.get("user-session-id")]
         .find(value => value && SESSION_ID.test(value)) ?? ""
+      const clientSessionRaw = [headers.get("x-codearts-client-session"), headers.get("x-magpie-session")]
+        .map(value => String(value || "").trim())
+        .find(value => value && !/^magpie-[0-9a-f]{24}$/.test(value)) ?? ""
+      const clientNs = clientSessionRaw ? hash(`client\n${clientSessionRaw}`) : ""
+      const sysLead = []
+      for (const m of messages || []) {
+        if (m?.role === "system" || m?.role === "developer") sysLead.push(m)
+        else break
+      }
+      const sysFp = hash(sysLead.map(m => typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")).join("\u0000"))
       const users = messages.flatMap((message, index) =>
         realUserMessage(message) && !toolImageContinuation(messages, index) ? [index] : [])
-      const prefixKey = (index) => hash(`${namespace}\n${explicit}\n${canonicalMessages(messages.slice(0, index + 1))}`)
-      // Standalone auxiliary requests still get content-specific state rather
-      // than sharing an empty normalized prefix with every background task.
-      const key = users.length ? prefixKey(users.at(-1)) : hash(`${namespace}\n${explicit}\nauxiliary\n${canonicalMessages(messages, { keepSynthetic: true })}`)
+      // 最后一条非工具 user 若是 compact/标题等合成消息，则视为辅助请求：沿用会话 sessionId 但绝不复用上一轮 messageId
+      let lastRawUserIdx = -1
+      for (let i = (messages?.length || 0) - 1; i >= 0; i--) {
+        if (messages[i]?.role === "user") { lastRawUserIdx = i; break }
+      }
+      const trailingSynthetic = lastRawUserIdx >= 0 && !realUserMessage(messages[lastRawUserIdx])
+      const prefixKey = (index) => hash(`${namespace}\n${explicit}\n${clientNs}\n${sysFp}\n${canonicalMessages(messages.slice(0, index + 1))}`)
+      const key = !trailingSynthetic && users.length ? prefixKey(users.at(-1)) : hash(`${namespace}\n${explicit}\n${clientNs}\n${sysFp}\nauxiliary\n${canonicalMessages(messages, { keepSynthetic: true })}`)
       const found = turns.get(key)
-      if (found) { turns.delete(key); turns.set(key, { ...found, touched: at }); return found }
+      if (found && !trailingSynthetic) { turns.delete(key); turns.set(key, { ...found, touched: at }); return found }
       let sessionId = explicit
       for (let i = users.length - 2; !sessionId && i >= 0; i--) sessionId = turns.get(prefixKey(users[i]))?.sessionId
+      if (!sessionId && clientNs && trailingSynthetic) {
+        for (const t of turns.values()) if (t.sessionId && !explicit) { sessionId = t.sessionId; break }
+      }
       const turn = {
         sessionId: sessionId || createOpenCodeId("ses", at),
         messageId: createOpenCodeId("msg", at), traceId: randomBytes(16).toString("hex"), at, touched: at,
