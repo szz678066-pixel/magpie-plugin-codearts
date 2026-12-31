@@ -2419,6 +2419,7 @@ async function signedFetch(cred, input, init, context) {
   // Hash the original history before shortening tool names or shaping thinking.
   const isChat = typeof parsed?.model === "string" && Array.isArray(parsed.messages)
   const turn = isChat ? (context.turns ??= createTurnState(context.sessionId)).resolve(parsed.messages, baseHeaders) : null
+  baseHeaders.delete("x-codearts-client-session")
   const chat = prepareChatBody(parsed, { ...context, station: stationOf(cred).id })
   if (chat) body = utf8(JSON.stringify(chat.body))
   const model = upstreamModelId(parsed?.model)
@@ -4428,6 +4429,14 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
   ]
 
   return {
+    // Tell createTurnState which client conversation this request belongs to (kept local, removed before signing)
+    "chat.headers": async (input, output) => {
+      const id = input?.model?.providerID ?? input?.provider?.info?.id
+      if (id !== PROVIDER || !input?.sessionID) return
+      const raw = String(input.sessionID).trim()
+      if (!raw || /^magpie-[0-9a-f]{24}$/.test(raw)) return
+      output.headers["x-codearts-client-session"] = raw.slice(0, 128)
+    },
     // The provider and the models it has before anyone is signed in.
     config: async (config) => {
       config.provider ??= {}
