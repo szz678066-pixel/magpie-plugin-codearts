@@ -221,16 +221,10 @@ const SESSION_LIMIT_ERROR = "TM.00001041"
 // a request without it is a session of its own, held for about a minute, so
 // three requests in a minute used to fill the account.
 const SESSION_HEADER = "x-ot-session-id"
-// The user-agent CodeArts Agent's own chats carry (#1900). Its agent kernel
-// (agentkernelServer in the huaweicloud.codearts-snap extension of CodeArts
-// Agent 26.11.200, a Bun 1.4.4 build) signs a chat with getInferhubHcHeaders,
-// which sets no user-agent, and posts it through @ai-sdk/provider-utils 4.0.21,
-// which adds `ai-sdk/provider-utils/4.0.21` and `runtime/<navigator.userAgent,
-// lowercased>`; Bun's navigator.userAgent is `Bun/1.4.4`. What the plugin's
-// fetch sends never carries the caller's: Huawei's WAF answers
-// `magpie/<version>` (and `opencode/…`) with 403 `TM.00000001`.
-// The SDK adds this value after signing, for chat and non-chat requests.
-const CHAT_USER_AGENT = "ai-sdk/provider-utils/4.0.21 runtime/bun/1.4.4"
+// Unified CLI identity matching client-profile.mjs (x-ot-client-type: CLI,
+// x-ot-client-version: 26.11.21, x-ot-function: agent-tui): never mix a CLI
+// client header set with a Bun ai-sdk user-agent.
+const CHAT_USER_AGENT = "codearts-cli/26.11.21"
 // What Huawei's gateway answers a request its WAF refused (`网络繁忙，请稍后重试`),
 // as a 403: the request was turned away, not the sign-in.
 const GATEWAY_REFUSED = "TM.00000001"
@@ -244,13 +238,14 @@ const SIGN_IN_GONE = /^(APIG\.0613|DEV\.0000000[123])$/
 // and a `trace-id`; the agent polls this until the trace is `promoted`, then
 // sends the request again, and DELETEs it when it gives up.
 const TRACE_QUEUE_URL = (traceId) => `${SNAP_HOST}/api/v1/concurrency/trace-queues/${encodeURIComponent(traceId)}`
-const QUEUE_BUDGET_MS = 300_000
+const QUEUE_BUDGET_MS = 15_000
 /** magpie's: "1" when another candidate follows this request. */
 const FALLBACK_HEADER = "x-magpie-fallback"
-// Per-account in-flight cap; options may lower, but not raise, the gateway limit.
-const ACCOUNT_MAX_INFLIGHT = 3
-const SESSION_RETRY_DELAYS_MS = [2_000, 4_000, 6_000, 8_000, 10_000] // the last repeats
-const SESSION_RETRY_BUDGET_MS = 150_000
+// Per-account local in-flight cap; overflow waits at most 3s then 429s so the gateway switches accounts.
+const ACCOUNT_MAX_INFLIGHT = 6
+const GATE_ACQUIRE_TIMEOUT_MS = 3_000
+const SESSION_RETRY_DELAYS_MS = [1_000, 2_000] // the last repeats within the short budget
+const SESSION_RETRY_BUDGET_MS = 6_000
 // A body nobody drains must not hold an in-flight permit forever.
 const PERMIT_MAX_HOLD_MS = 15 * 60 * 1000
 // How much of a 200 body to read while looking for an embedded error.
@@ -1227,10 +1222,323 @@ function isRegularModel(model, state) {
  *   agent's own, to put back in the answer; null when none was cut).
  * A body that is not a chat (no `model` + `messages`) gives null.
  */
+function estTokens(text) {
+  const s = String(text ?? "")
+  let n = 0
+  for (const ch of s) n += ch.codePointAt(0) >= 0x2e80 ? 1 : 0.25
+  return Math.max(1, Math.ceil(n))
+}
+
+function plainTextOfContent(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content.map((part) => {
+      if (typeof part === "string") return part
+      if (!part || typeof part !== "object") return ""
+      if (typeof part.text === "string") return part.text
+      if (typeof part.content === "string") return part.content
+      return ""
+    }).filter(Boolean).join("\n")
+  }
+  if (content === undefined || content === null) return ""
+  return typeof content === "object" ? JSON.stringify(content) : String(content)
+}
+
+function normalizeToolCallArguments(args) {
+  if (args && typeof args === "object" && !Array.isArray(args)) {
+    try { return JSON.stringify(args) } catch { return "{}" }
+  }
+  if (typeof args === "string") {
+    const t = args.trim()
+    if (!t) return "{}"
+    try {
+      const v = JSON.parse(t)
+      if (v && typeof v === "object") return t
+    } catch {}
+    return "{}"
+  }
+  return "{}"
+}
+
+function cleanToolCallId(id, fallbackIndex) {
+  const s = String(id ?? "").trim().replace(/[^A-Za-z0-9_-]/g, "_")
+  return s || `call_${fallbackIndex}`
+}
+
+function cleanMessageName(name) {
+  if (typeof name !== "string" || !name) return undefined
+  const cleaned = name.replace(/[^A-Za-z0-9_-]/g, "_").replace(/^[^A-Za-z_]+/, "")
+  return cleaned ? cleaned.slice(0, 64) : undefined
+}
+
+function normalizeMessageContent(content, multimodal) {
+  if (!Array.isArray(content)) {
+    return content === undefined || content === null ? "" : (typeof content === "string" ? content : String(content))
+  }
+  const parts = []
+  let hasNonText = false
+  for (const part of content) {
+    if (typeof part === "string") { parts.push({ type: "text", text: part }); continue }
+    if (!part || typeof part !== "object") continue
+    const type = String(part.type || "text")
+    if (type === "image_url" || type === "image" || type === "input_image") {
+      if (multimodal) {
+        hasNonText = true
+        const clean = { ...part }
+        delete clean.cache_control
+        parts.push(clean)
+      } else {
+        parts.push({ type: "text", text: "[图片]" })
+      }
+      continue
+    }
+    if (type === "text" || type === "input_text" || type === "output_text" || typeof part.text === "string") {
+      parts.push({ type: "text", text: String(part.text ?? "") })
+    } else if (multimodal) {
+      hasNonText = true
+      const clean = { ...part }
+      delete clean.cache_control
+      parts.push(clean)
+    } else {
+      const t = plainTextOfContent(part)
+      if (t) parts.push({ type: "text", text: t })
+    }
+  }
+  if (!hasNonText) return parts.map((p) => p.text || "").join("\n")
+  return parts
+}
+
+/** Normalize chat messages for InferHub templates (orphan tools, bad JSON args, mid-system roles). */
+function normalizeMessagesForInferHub(messages, model = "") {
+  const list = Array.isArray(messages) ? messages : []
+  const multimodal = isMultimodal(model)
+  const cleanNameMap = new Map()
+  // Build ordered cleaned tool_calls per assistant first so name shortening map stays consistent.
+  const prepared = list.map((raw, idx) => {
+    if (!raw || typeof raw !== "object") return null
+    const m = { ...raw }
+    delete m.cache_control
+    const cname = cleanMessageName(m.name)
+    if (cname) m.name = cname
+    else delete m.name
+    if (m.role !== "assistant" || !Array.isArray(m.tool_calls) || m.tool_calls.length === 0) {
+      if (m.role !== "assistant") delete m.tool_calls
+      return m
+    }
+    const seen = new Set()
+    m.tool_calls = m.tool_calls.map((tc, ti) => {
+      const fn = (tc && typeof tc.function === "object") ? tc.function : {}
+      const rawName = String(fn.name ?? tc?.name ?? "tool").trim() || "tool"
+      let id = cleanToolCallId(tc?.id, `${idx}_${ti}`)
+      while (seen.has(id)) id = `${id}_${ti}`
+      seen.add(id)
+      if (!cleanNameMap.has(id)) cleanNameMap.set(id, rawName)
+      return {
+        id,
+        type: "function",
+        function: { name: rawName, arguments: normalizeToolCallArguments(fn.arguments) },
+      }
+    })
+    return m
+  })
+
+  // Pass 1: role normalization (leading systems merged; non-leading system/developer -> user reminder)
+  const roleFixed = []
+  let seenNonSystem = false
+  for (const m of prepared) {
+    if (!m) continue
+    if (m.role === "system" || m.role === "developer") {
+      const text = plainTextOfContent(m.content)
+      if (!seenNonSystem) {
+        const last = roleFixed[roleFixed.length - 1]
+        if (last && last.role === "system") {
+          last.content = [last.content, text].filter(Boolean).join("\n\n")
+        } else {
+          const { tool_calls, tool_call_id, ...rest } = m
+          roleFixed.push({ ...rest, role: "system", content: text })
+        }
+        continue
+      }
+      const wrapped = `<system-reminder>\n${text || "请继续完成当前任务。"}\n</system-reminder>`
+      roleFixed.push({ role: "user", content: wrapped })
+      continue
+    }
+    seenNonSystem = true
+    roleFixed.push(m)
+  }
+
+  // Pass 2: pair tool results with their assistant tool_calls; orphan tools -> user blocks
+  const out = []
+  const lastAssistantIdx = roleFixed.reduce((acc, m, i) => (m.role === "assistant" ? i : acc), -1)
+  const consumed = new Set()
+  for (let i = 0; i < roleFixed.length; i++) {
+    if (consumed.has(i)) continue
+    const m = { ...roleFixed[i] }
+    if (m.role !== "assistant") delete m.reasoning_content
+    else if (i !== lastAssistantIdx) delete m.reasoning_content
+    if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      m.content = normalizeMessageContent(m.content, multimodal)
+      if (m.content === "" || Array.isArray(m.content) && m.content.length === 0) m.content = ""
+      out.push(m)
+      const expected = m.tool_calls.map((tc) => tc.id)
+      const matched = new Map()
+      // Scan the contiguous tool block following this assistant
+      let j = i + 1
+      for (; j < roleFixed.length; j++) {
+        const next = roleFixed[j]
+        if (!next || next.role !== "tool") break
+        if (consumed.has(j)) continue
+        const tid = cleanToolCallId(next.tool_call_id, "")
+        if (expected.includes(tid) && !matched.has(tid)) {
+          const text = plainTextOfContent(next.content).trim() || "(empty)"
+          matched.set(tid, { role: "tool", tool_call_id: tid, content: plainTextOfContent(next.content) || "(empty)" })
+          consumed.add(j)
+        }
+      }
+      for (const tid of expected) {
+        out.push(matched.get(tid) || { role: "tool", tool_call_id: tid, content: "(no output)" })
+      }
+      continue
+    }
+    if (m.role === "tool") {
+      const tid = String(m.tool_call_id ?? "").trim() || "unknown"
+      const text = plainTextOfContent(m.content) || "(empty)"
+      out.push({ role: "user", content: `<tool_result id="${tid.replace(/"/g, "&quot;")}">${text}</tool_result>` })
+      continue
+    }
+    delete m.tool_call_id
+    m.content = normalizeMessageContent(m.content, multimodal)
+    if (m.content === "" && m.role === "assistant") m.content = ""
+    if (m.content === "" && m.role === "user") m.content = " "
+    out.push(m)
+  }
+  return out
+}
+
+function promptTokensFromMessages(messages, tools) {
+  let text = ""
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || typeof m !== "object") continue
+    text += plainTextOfContent(m.content) + "\n"
+    if (Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) text += String(tc?.function?.arguments || "") + "\n"
+    }
+  }
+  if (Array.isArray(tools) && tools.length) text += JSON.stringify(tools)
+  return Math.max(1, estTokens(text))
+}
+
+function nonZeroOpenAIUsage(u, promptEstimate, outputText = "") {
+  const base = u && typeof u === "object" ? { ...u } : {}
+  const p = Number(base.prompt_tokens ?? base.input_tokens ?? 0) || 0
+  const c = Number(base.completion_tokens ?? base.output_tokens ?? 0) || 0
+  const prompt_tokens = p > 0 ? p : Math.max(1, Number(promptEstimate) || 1)
+  const completion_tokens = c > 0 ? c : Math.max(1, estTokens(outputText || "x"))
+  const { input_tokens, output_tokens, ...rest } = base
+  return { ...rest, prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens }
+}
+
+/** Wrap an OpenAI SSE stream so the final usage-carrying chunk always has non-zero prompt_tokens. */
+function ensureStreamUsageNonZero(stream, promptEstimate) {
+  if (!stream || typeof stream.getReader !== "function") return stream
+  const reader = stream.getReader()
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  let rest = ""
+  let lastGoodUsage = null
+  let outputText = ""
+  let doneSent = false
+  let emittedNonZero = false
+  const meta = { id: `chatcmpl-${Date.now()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: "" }
+
+  const usageChunk = () => `data: ${JSON.stringify({ ...meta, choices: [], usage: nonZeroOpenAIUsage(lastGoodUsage, promptEstimate, outputText) })}\n\n`
+
+  const handleEvent = (ev) => {
+    if (doneSent) return ""
+    const lines = ev.split("\n")
+    const dataLines = lines.filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart())
+    if (!dataLines.length) return ev.trim() ? `${ev}\n\n` : ""
+    const isDone = dataLines.includes("[DONE]")
+    const out = []
+    for (const d of dataLines) {
+      if (d === "[DONE]") continue
+      const j = safeJson(d)
+      if (!j || typeof j !== "object") { out.push(`data: ${d}`); continue }
+      if (typeof j.id === "string" && j.id) meta.id = j.id
+      if (j.model) meta.model = j.model
+      const choices = Array.isArray(j.choices) ? j.choices : []
+      for (const c of choices) {
+        const dc = c?.delta?.content
+        if (typeof dc === "string") outputText += dc
+        if (typeof c?.delta?.reasoning_content === "string") outputText += c.delta.reasoning_content
+      }
+      if (j.usage !== undefined && j.usage !== null) {
+        const p = Number(j.usage.prompt_tokens ?? j.usage.input_tokens ?? 0) || 0
+        const c = Number(j.usage.completion_tokens ?? j.usage.output_tokens ?? 0) || 0
+        if (p > 0) {
+          lastGoodUsage = nonZeroOpenAIUsage(j.usage, promptEstimate, outputText)
+          emittedNonZero = true
+          j.usage = lastGoodUsage
+        } else {
+          j.usage = nonZeroOpenAIUsage(lastGoodUsage, promptEstimate, outputText)
+        }
+      } else {
+        const hasFinish = choices.some((ch) => ch && ch.finish_reason)
+        if (hasFinish) {
+          j.usage = nonZeroOpenAIUsage(lastGoodUsage, promptEstimate, outputText)
+          lastGoodUsage = j.usage
+          emittedNonZero = true
+        }
+      }
+      out.push(`data: ${JSON.stringify(j)}`)
+    }
+    if (isDone) {
+      if (!emittedNonZero && !lastGoodUsage) out.push(`data: ${JSON.stringify({ ...meta, choices: [], usage: nonZeroOpenAIUsage(lastGoodUsage, promptEstimate, outputText) })}`)
+      out.push("data: [DONE]")
+      doneSent = true
+    }
+    return out.length ? out.join("\n\n") + "\n\n" : ""
+  }
+
+  return new ReadableStream({
+    async pull(controller) {
+      for (;;) {
+        const cut = rest.indexOf("\n\n")
+        if (cut >= 0) {
+          const ev = rest.slice(0, cut).replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+          rest = rest.slice(cut + 2).replace(/^\r?\n/, "")
+          const s = handleEvent(ev)
+          if (s) { controller.enqueue(enc.encode(s)); return }
+          continue
+        }
+        const { done, value } = await reader.read()
+        if (done) {
+          rest += dec.decode()
+          if (rest.trim() && !doneSent) {
+            const s = handleEvent(rest.replace(/\r\n/g, "\n"))
+            rest = ""
+            if (s) { controller.enqueue(enc.encode(s)); return }
+          }
+          if (!doneSent) {
+            if (!emittedNonZero) controller.enqueue(enc.encode(usageChunk()))
+            controller.enqueue(enc.encode("data: [DONE]\n\n"))
+            doneSent = true
+          }
+          controller.close()
+          return
+        }
+        rest += dec.decode(value, { stream: true })
+      }
+    },
+    cancel(reason) { return reader.cancel(reason).catch(() => {}) },
+  })
+}
+
 function prepareChatBody(parsed, { thinking = true, station = "mainland" } = {}) {
   if (!parsed || typeof parsed.model !== "string" || !Array.isArray(parsed.messages)) return null
   const body = { ...parsed, model: upstreamModelId(parsed.model) }
   const names = shortenToolNames(body)
+  body.messages = normalizeMessagesForInferHub(body.messages, body.model)
   // `injected`: ours to take back should a model refuse the parameter.
   //
   // The caller's level is the gateway's own word for it (measured 2026-11-04:
@@ -1252,7 +1560,7 @@ function prepareChatBody(parsed, { thinking = true, station = "mainland" } = {})
     if (NO_THINKING.has(spoken)) {
       delete body.reasoning_effort
       if (body.thinking === undefined) body.thinking = DISABLE_THINKING
-    } else if (levels.length === 0 || levels.includes(spoken)) {
+    } else if (levels.includes(spoken)) {
       body.reasoning_effort = spoken
     } else {
       // a level this model does not take: the request goes as it was written,
@@ -1580,7 +1888,7 @@ function isStaleCredential(text) {
 
 /** Codes magpie should treat as "try another account later": quota or a rate limit. */
 function isRateLimitCode(code) {
-  return /4291|8111\d|(^|\.)429(\.|$)/.test(String(code ?? ""))
+  return /4291|8111\d|(^|\.)429(\.|$)|TM\.00030030/.test(String(code ?? ""))
 }
 
 /**
@@ -1814,7 +2122,7 @@ function replayBody(head, release) {
 }
 
 /** Fold streamed `choices[].delta` chunks into one OpenAI completion object. */
-function completionFromChunks(events) {
+function completionFromChunks(events, promptEstimate = 0) {
   const first = events[0] ?? {}
   const content = []
   const reasoning = []
@@ -1824,7 +2132,11 @@ function completionFromChunks(events) {
   let usage = null
   let model = first.model
   for (const ev of events) {
-    if (ev.usage) usage = ev.usage
+    if (ev.usage) {
+      const p = Number(ev.usage.prompt_tokens ?? ev.usage.input_tokens ?? 0) || 0
+      if (p > 0 || !usage) usage = ev.usage
+      else if (Number(ev.usage.completion_tokens ?? ev.usage.output_tokens ?? 0) > 0 && Number(usage.completion_tokens ?? 0) === 0) usage = { ...usage, ...ev.usage, prompt_tokens: usage.prompt_tokens }
+    }
     if (typeof ev.model === "string" && ev.model) model = ev.model
     const choice = Array.isArray(ev.choices) ? ev.choices[0] : undefined
     if (!choice) continue
@@ -1860,7 +2172,7 @@ function completionFromChunks(events) {
     created: num(first.created) || Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message, finish_reason: finish ?? (calls.length ? "tool_calls" : "stop") }],
-    ...(usage ? { usage } : {}),
+    usage: nonZeroOpenAIUsage(usage, promptEstimate, `${content.join("")}${reasoning.join("")}`),
   }
 }
 
@@ -2033,7 +2345,7 @@ function injectCreditIntoSse(body, creditLookup) {
 }
 
 /** Answer a caller that asked for JSON: read the whole stream, fold it. */
-async function foldAnswer(res, head, names = null, onRefused = null, creditLookup = null) {
+async function foldAnswer(res, head, names = null, onRefused = null, creditLookup = null, promptEstimate = 0) {
   let text = head.text
   if (head.reader) {
     for (;;) {
@@ -2063,15 +2375,16 @@ async function foldAnswer(res, head, names = null, onRefused = null, creditLooku
         }
       }
     }
-    return new Response(JSON.stringify(restoreToolNames(completionFromChunks(events), names)), { status: res.status, statusText: res.statusText, headers })
+    return new Response(JSON.stringify(restoreToolNames(completionFromChunks(events, promptEstimate), names)), { status: res.status, statusText: res.statusText, headers })
   }
   // The gateway answered JSON after all, or nothing at all.
   const whole = safeJson(text)
   if (Array.isArray(whole?.choices)) {
     const credit = creditLookup && whole.usage ? await creditLookup() : undefined
-    const body = names || credit !== undefined
-      ? JSON.stringify(restoreToolNames(credit !== undefined ? { ...whole, usage: { ...whole.usage, credit } } : whole, names))
-      : text
+    const promptEst = promptEstimate || promptTokensFromMessages(parsedMessagesForEstimate(head), null)
+    const withUsage = { ...whole, usage: nonZeroOpenAIUsage(whole.usage, promptEst, plainTextOfContent(whole.choices?.[0]?.message?.content)) }
+    if (credit !== undefined) withUsage.usage = { ...withUsage.usage, credit }
+    const body = JSON.stringify(restoreToolNames(withUsage, names))
     return new Response(body, { status: res.status, statusText: res.statusText, headers })
   }
   const code = errorCodeOf(text)
@@ -2145,7 +2458,7 @@ function rebuildResponse(res, text, extraHeaders = {}) {
  * back as `TM.00001041`. `acquire` resolves to that permit's release (safe to
  * call twice); a permit is let go by itself after PERMIT_MAX_HOLD_MS.
  */
-function createConcurrencyGate(limit) {
+function createConcurrencyGate(limit, acquireTimeoutMs = GATE_ACQUIRE_TIMEOUT_MS) {
   let active = 0
   const waiters = []
   const grant = () => {
@@ -2165,20 +2478,34 @@ function createConcurrencyGate(limit) {
   return {
     get active() { return active },
     get waiting() { return waiters.length },
-    acquire(signal) {
+    acquire(signal, timeoutMs = acquireTimeoutMs) {
       if (signal?.aborted) return Promise.reject(abortError(signal))
       if (active < limit) return Promise.resolve(grant())
       return new Promise((resolve, reject) => {
+        let timer = null
+        const cleanup = () => {
+          if (timer) clearTimeout(timer)
+          signal?.removeEventListener("abort", onAbort)
+        }
         const onAbort = () => {
           const i = waiters.indexOf(waiter)
           if (i >= 0) waiters.splice(i, 1)
+          cleanup()
           reject(abortError(signal))
         }
         const waiter = {
           admit() {
-            signal?.removeEventListener("abort", onAbort)
+            cleanup()
             resolve(grant())
           },
+        }
+        if (Number(timeoutMs) > 0) {
+          timer = setTimeout(() => {
+            const i = waiters.indexOf(waiter)
+            if (i >= 0) waiters.splice(i, 1)
+            cleanup()
+            reject(Object.assign(new Error("CodeArts account in-flight gate timeout"), { code: "GATE_TIMEOUT", status: 429 }))
+          }, Number(timeoutMs))
         }
         signal?.addEventListener("abort", onAbort, { once: true })
         waiters.push(waiter)
@@ -2422,6 +2749,7 @@ async function signedFetch(cred, input, init, context) {
   baseHeaders.delete("x-codearts-client-session")
   const chat = prepareChatBody(parsed, { ...context, station: stationOf(cred).id })
   if (chat) body = utf8(JSON.stringify(chat.body))
+  const promptEstimate = chat ? promptTokensFromMessages(chat.body.messages, chat.body.tools) : 1
   const model = upstreamModelId(parsed?.model)
   let extra = isBenefitModel(model, context.state) ? { maas_type: "benefit" } : undefined
   const signal = init?.signal ?? req?.signal ?? undefined
@@ -2433,9 +2761,6 @@ async function signedFetch(cred, input, init, context) {
     const headers = new Headers(baseHeaders)
     // The body may have been reshaped: the transport counts it again.
     headers.delete("content-length")
-    if (turn) {
-      for (const name of ["ide-name", "ide-version", "plugin-name", "plugin-version"]) headers.delete(name)
-    }
     signed.forEach((value, key) => headers.set(key, value))
     headers.set("Chat-Id", context.chatId)
     headers.set("Session-Id", context.sessionId)
@@ -2476,13 +2801,22 @@ async function signedFetch(cred, input, init, context) {
     return withSignInMark(await send(), true)
   }
 
-  const release = await context.gate.acquire(signal)
+  let release
+  try {
+    release = await context.gate.acquire(signal, context.gateTimeoutMs ?? GATE_ACQUIRE_TIMEOUT_MS)
+  } catch (e) {
+    if (e?.code === "GATE_TIMEOUT") {
+      return errorResponse(429, "", "CodeArts 当前账号并发已满，请换号重试", { "Retry-After": "2", "X-Magpie-Sign-In": "kept" })
+    }
+    throw e
+  }
   let handedOver = false
   try {
     const clock = context.now ?? Date.now
     const started = clock()
     let renewed = false
     let claimTried = false
+    let templateHealRetried = false
     let queueDeadline = 0
     for (let attempt = 0; ; attempt += 1) {
       const res = await send()
@@ -2501,7 +2835,7 @@ async function signedFetch(cred, input, init, context) {
           }
           queueDeadline ||= Date.now() + (context.queueBudgetMs ?? QUEUE_BUDGET_MS)
           if ((await waitInQueue(active, queued, context, signal, queueDeadline)) === "promoted") continue
-          return errorResponse(429, "", "排队等待超时或已被移出队列，请稍后再试")
+          return errorResponse(429, "", "排队等待超时或已被移出队列，请换号或稍后再试", { "Retry-After": "2", "X-Magpie-Sign-In": "kept" })
         }
       }
       if (res.ok) {
@@ -2516,10 +2850,11 @@ async function signedFetch(cred, input, init, context) {
               signal,
             }))
             : null
-          if (chat.fold) return await foldAnswer(res, head, chat.names, refused, creditLookup)
+          if (chat.fold) return await foldAnswer(res, head, chat.names, refused, creditLookup, promptEstimate)
           handedOver = true
           const body = creditLookup ? injectCreditIntoSse(replayBody(head, release), creditLookup) : replayBody(head, release)
-          const stream = restoreToolNamesInStream(watchContentRefusal(body, refused), chat.names)
+          const withUsage = ensureStreamUsageNonZero(watchContentRefusal(body, refused), promptEstimate)
+          const stream = restoreToolNamesInStream(withUsage, chat.names)
           return new Response(stream, { status: res.status, statusText: res.statusText, headers: streamHeaders(res.headers) })
         }
         text = head.text
@@ -2531,6 +2866,9 @@ async function signedFetch(cred, input, init, context) {
 
       if (isBodyTooLarge(text)) return bodyTooLargeResponse(body.length, code)
       if (isOverInferHubLimit(body.length, code || text)) return bodyTooLargeResponse(body.length, code, 10)
+      if (code === "TM.00030030" || text.includes("TM.00030030")) {
+        return errorResponse(429, code || "TM.00030030", firstOf(errorMessageOf(text), "CodeArts 月度额度已达上限，请换号或稍后重试"), { "Retry-After": "60", "X-Magpie-Sign-In": "kept" })
+      }
       // before the 401/403 rules: a content refusal is never the sign-in
       if (isContentRefused(code || text)) {
         if (turn) context.turns.forget(turn)
@@ -2549,11 +2887,13 @@ async function signedFetch(cred, input, init, context) {
         return renewed ? refusedAfterRenewalResponse(res.status, text) : signInExpiredResponse(text)
       }
       if (res.status === 403) return forbiddenResponse(res, text)
-      // The thinking parameter is the plugin's own: a model that refuses it
-      // gets the request again as the caller wrote it.
-      if (res.status === 400 && chat.injected && /thinking/i.test(text)) {
+      // thinking / reasoning_effort / template parameter errors: withdraw both and retry once only.
+      if (res.status === 400 && !templateHealRetried && (chat.injected || chat.body.thinking !== undefined || chat.body.reasoning_effort !== undefined)
+          && /thinking|tokenization failed|parameter check failed|81001/i.test(text)) {
+        templateHealRetried = true
         chat.injected = false
         delete chat.body.thinking
+        delete chat.body.reasoning_effort
         body = utf8(JSON.stringify(chat.body))
         continue
       }
@@ -2594,12 +2934,15 @@ async function signedFetch(cred, input, init, context) {
           await (context.sleep ?? delay)(wait, signal)
           continue
         }
-        return errorResponse(429, SESSION_LIMIT_ERROR, firstOf(errorMessageOf(text), "并发会话数已达上限，请稍后再试"))
+        return errorResponse(429, SESSION_LIMIT_ERROR, firstOf(errorMessageOf(text), "并发会话数已达上限，请换号重试"), { "Retry-After": "2", "X-Magpie-Sign-In": "kept" })
       }
       // an image the model can't take is the request's fault, whatever
       // status it came with
       if (!res.ok && isNotMultimodal(code || text)) return errorResponse(400, code, firstOf(errorMessageOf(text), "the model takes no images"))
-      if (!res.ok) return rebuildResponse(res, text)
+      if (!res.ok) {
+        if (res.status === 429) return errorResponse(429, code, firstOf(errorMessageOf(text), "CodeArts rate limited"), { "Retry-After": res.headers.get("retry-after") || "2", "X-Magpie-Sign-In": "kept" })
+        return rebuildResponse(res, text)
+      }
       return errorResponse(embeddedErrorStatus(code), code, firstOf(errorMessageOf(text), "the gateway answered with an error"))
     }
   } finally {
@@ -3060,7 +3403,7 @@ function parseModelInfo(m, seen) {
   seen.add(id)
   const rawName = m.model_name
   const name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : prettify(id)
-  const info = { id, name, context: num(m.context_window) || CONTEXT_WINDOWS[base] }
+  const info = { id, name, context: num(m.context_window) || CONTEXT_WINDOWS[base] || 262144 }
   const output = num(m.max_tokens)
   if (output > 0) info.output = Math.min(output, MAX_OUTPUT_TOKENS)
   return info
@@ -3135,7 +3478,7 @@ function parseAgentModel(m) {
     name: firstOf(m.display_name, m.model_name),
     rate: creditRateOf(m.credit ?? p.credit),
     ...(p.thinking_type != null ? { reasoning: true } : {}),
-    context: num(p.context_window),
+    context: num(p.context_window) || CONTEXT_WINDOWS[id] || CONTEXT_WINDOWS[normalizeModelId(id)] || 262144,
     ...(output > 0 ? { output: Math.min(output, MAX_OUTPUT_TOKENS) } : {}),
     // Configured by a user or a tenant, not one of CodeArts' own.
     own: m.model_type === "third" || m.model_type === "custom" || m.is_custom_model === true,
@@ -4222,7 +4565,7 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
     return {
       name: m.name ?? m.id,
       // Declared so a caller never sends its own, larger default.
-      limit: { context: m.context ?? 0, output: MAX_OUTPUT_TOKENS },
+      limit: { context: m.context || CONTEXT_WINDOWS[m.id] || 262144, output: MAX_OUTPUT_TOKENS },
       tool_call: true,
       // Said either way, never left out: magpie reads a missing input.image as
       // unknown and falls back to models.dev's vote for a same-named model.
@@ -4275,7 +4618,7 @@ export const CodeArtsAuthPlugin = async ({ client } = {}, options = {}) => {
       ...base,
       id: live.id,
       name: live.name || base.name || live.id,
-      limit: { context: live.context ?? base.limit?.context ?? 0, output: live.output ?? MAX_OUTPUT_TOKENS },
+      limit: { context: live.context || base.limit?.context || CONTEXT_WINDOWS[live.id] || 262144, output: live.output ?? MAX_OUTPUT_TOKENS },
       capabilities: {
         ...capabilities,
         ...(thinks ? { reasoning: true } : {}),
@@ -4857,7 +5200,7 @@ export const _internal = {
   claimBenefit, ensureBenefitClaimed, parseAgentModel, fetchAgentModels,
   readGrants, recordGrant, readUnconfirmed, recordUnconfirmed, grantExpiry, grantBatches, soonestLapse, bucketLapse, fetchCreditBatches,
   PACKAGE_CREDIT_PAGE_URL, OPS_CREDIT_OVERVIEW_URL, OPS_CREDIT_CAMPAIGN_URL,
-  toBytes, isBenefitModel, prepareChatBody, signedFetch, signedGet,
+  toBytes, isBenefitModel, prepareChatBody, normalizeMessagesForInferHub, ensureStreamUsageNonZero, nonZeroOpenAIUsage, estTokens, CHAT_USER_AGENT, signedFetch, signedGet,
   TOOL_NAME_LIMIT, cutToolName, shortenToolNames, restoreToolNames, restoreToolNamesInStream,
   parseSseEvents, errorCodeOf, errorMessageOf, isStaleCredential, isRateLimitCode, embeddedErrorStatus, isNotMultimodal, classifyHead,
   peekAnswer, watchContentRefusal, refusedLineCode, completionFromChunks, createConcurrencyGate, delay, retryDelayMs,
