@@ -3453,7 +3453,7 @@ function usageFromStatistics(raw, benefitRaw, { batches, grants, benefitIds, now
       lapse = { at: soonest, credit: [...lapses.values()].filter((l) => beijingDay(l.at) === day).reduce((n, l) => n + l.credit, 0) }
     }
     const left = Math.max(0, w.limit - w.amount)
-    if (lapse && left > 0) {
+    if (lapse && left > 0 && Number(lapse.at) > now + 5 * 60_000) {
       w.runsOutAt = new Date(lapse.at).toISOString()
       w.runsOut = Math.min(lapse.credit, left)
     }
@@ -3464,6 +3464,37 @@ function usageFromStatistics(raw, benefitRaw, { batches, grants, benefitIds, now
   // the next, as WorkBuddy's Credits, Extra credits and Total credits do
   // (Dark_Modest on Discord).
   const totalLabel = CREDIT_METRIC_LABELS[TOTAL_CREDIT_METRIC]
+  // Merge metrics that represent the exact same pool of credits (identical limit & amount),
+  // e.g. gift-only accounts reporting both 「赠送积分包」 and 「总积分」 = 126/350.
+  // Prefer the main (non-aside, has resetsAt) total row as the primary meter, drop duplicates.
+  {
+    const seenKey = new Map()
+    const deduped = []
+    for (const w of windows) {
+      const k = `${w.limit}|${w.amount}`
+      if (!seenKey.has(k)) {
+        seenKey.set(k, deduped.length)
+        deduped.push({ ...w })
+        continue
+      }
+      const idx = seenKey.get(k)
+      const cur = deduped[idx]
+      // if current existing is aside-only and new has resetsAt (monthly package), promote new as main
+      if (cur.aside && !w.aside) {
+        deduped[idx] = { ...w, aside: cur.aside && windows.some((x) => !x.aside && x !== cur && `${x.limit}|${x.amount}` !== k) }
+      }
+    }
+    // Final cleanup: only one non-aside row allowed; if all merged rows were aside, promote the first to main
+    const nonAside = deduped.filter((w) => !w.aside)
+    if (nonAside.length > 1) {
+      for (const w of deduped) if (w !== nonAside[0]) w.aside = true
+    } else if (nonAside.length === 0 && deduped.length > 0) {
+      deduped[0] = { ...deduped[0] }
+      delete deduped[0].aside
+    }
+    windows.length = 0
+    windows.push(...deduped)
+  }
   windows.sort((a, b) => (a.name === totalLabel ? 1 : b.name === totalLabel ? -1 : 0))
 
   // A plan metered in tokens (`is_token_package`, the international
